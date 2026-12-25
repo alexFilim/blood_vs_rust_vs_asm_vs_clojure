@@ -1,0 +1,5 @@
+Package {
+    name: "receipt_summary"
+    src: "src"
+    entry: "receipt_summary.main"
+}

@@ -1,0 +1,160 @@
+namespace receipt_summary
+
+priv const BUFFER_BYTES: u64 = 128 * 1024
+
+@derive(std.Json)
+priv struct Product {
+    id: u64,
+    name: str,
+}
+
+@derive(std.Json, Copy)
+priv struct Item {
+    product_id: u64,
+    quantity: u64,
+    line_total_cents: u64,
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    currency: str,
+    items: Vec<Item>,
+}
+
+priv struct Totals {
+    name: str,
+    units: u64,
+    revenue_cents: u64,
+}
+
+@derive(Copy)
+priv struct UnknownProduct {
+    id: u64,
+}
+
+priv fn open_lines(path: str) -> std.io.FdLineReader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    std.io.FdLineReader.new(move fd, path, std.io.Options.default())
+}
+
+priv fn load_catalog(path: str) -> Map<u64, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.json.Bad } {
+    let reader = open_lines(path)?
+    defer std.io.FdLineReader.close_quiet(move reader)
+
+    let catalog: Map<u64, str> = Map.new()
+    while true {
+        let .Some(line) = reader.next_line()? else { break }
+        let product = std.json.decode<Product>(line)?
+        catalog.insert(product.id, product.name.clone())
+    }
+    catalog
+}
+
+priv struct Sales {
+    currencies: Vec<str>,
+    totals: Map<(u64, u64), Totals>,
+}
+
+priv fn summarize(path: str, catalog: Map<u64, str>) -> Sales needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong, std.json.Bad, UnknownProduct } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_BYTES)
+    let line_start: u64 = 0
+    let scan_start: u64 = 0
+    let eof = false
+
+    let currencies: Vec<str> = []
+    let totals: Map<(u64, u64), Totals> = Map.new()
+    let currency_slots: Map<str, u64> = Map.new()
+    let last_currency = ""
+    let last_slot: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(buffer.view_of(), scan_start, buffer.len(), '\n')
+        if end - line_start > std.io.DEFAULT_MAX_LINE_BYTES {
+            fail std.io.TooLong { max: std.io.DEFAULT_MAX_LINE_BYTES }
+        }
+        if end == buffer.len() && !eof {
+            // Retain only the partial line when refilling the buffer.
+            buffer.consume(line_start)
+            line_start = 0
+            scan_start = buffer.len()
+            eof = std.sys.Fs.read_some_max(fd, mut buffer, BUFFER_BYTES)? == 0
+            continue
+        }
+        if end == line_start && eof { break }
+
+        let receipt = std.json.decode_bytes<Receipt>(buffer.view_range(line_start, end))?
+        line_start = if end < buffer.len() { end + 1 } else { end }
+        scan_start = line_start
+        if receipt.items.is_empty() { continue }
+
+        if currencies.is_empty() || receipt.currency != last_currency {
+            if currency_slots.lookup(receipt.currency) is .Some(slot) {
+                last_slot = slot
+            } else {
+                last_slot = currencies.len()
+                currency_slots.insert(receipt.currency.clone(), last_slot)
+                currencies.push(receipt.currency.clone())
+            }
+            last_currency = receipt.currency.clone()
+        }
+
+        for item in receipt.items {
+            let .Some(name) = catalog.get_view(item.product_id) else {
+                fail UnknownProduct { id: item.product_id }
+            }
+            let _ = totals.update_or_insert(
+                (item.product_id, last_slot),
+                || -> Totals { Totals { name: name.to_owned(), units: item.quantity, revenue_cents: item.line_total_cents } },
+                |mut total: Totals| -> () {
+                    total.units += item.quantity
+                    total.revenue_cents += item.line_total_cents
+                },
+            )
+        }
+    }
+    Sales { currencies, totals }
+}
+
+priv struct SummaryRow {
+    product_id: u64,
+    currency: str,
+    total: Totals,
+}
+
+priv fn write_summary(sales: Sales) needs { std.sys.Stdio } fails { std.sys.IoError, std.NotFound } {
+    let rows: Vec<SummaryRow> = []
+    for (product_id, currency_slot) in sales.totals.keys_view() {
+        rows.push(SummaryRow {
+            product_id,
+            currency: sales.currencies[currency_slot].clone(),
+            total: sales.totals.get((product_id, currency_slot))?,
+        })
+    }
+    rows.sort_by { a, b =>
+        if a.product_id < b.product_id { .Less }
+        else if a.product_id > b.product_id { .Greater }
+        else { std.text.cmp(a.currency, b.currency) }
+    }
+
+    let output = std.bytes.Bytes.new()
+    output.push_str("\nProduct totals:\n")
+    for row in rows {
+        output.push_str("  ${row.total.name} | ${row.total.units} units | ${row.total.revenue_cents} ${row.currency} cents\n")
+        if output.len() >= BUFFER_BYTES {
+            std.sys.Stdio.write_out(output.view_of())?
+            output.clear()
+        }
+    }
+    std.sys.Stdio.write_out(output.view_of())?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.json.Bad, std.NotFound, UnknownProduct } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let directory = if args.is_empty() { "data" } else { args[0].clone() }
+        let catalog = load_catalog(std.path.join(directory, "products.jsonl"))?
+        let sales = summarize(std.path.join(directory, "receipts.jsonl"), catalog)?
+        write_summary(sales)?
+    }
+}
