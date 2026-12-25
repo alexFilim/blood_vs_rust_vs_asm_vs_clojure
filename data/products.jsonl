@@ -1,0 +1,5 @@
+{"id":1,"name":"Notebook","price":4.50,"in_stock":true,"tags":["paper","school"],"description":"A5 lined notebook"}
+{"id":2,"name":"Pen","price":1.25,"in_stock":true,"tags":["writing"],"description":"Blue ink"}
+{"id":3,"name":"Desk Lamp","price":24.99,"in_stock":false,"tags":["lighting","office"],"description":null}
+{"id":4,"name":"Coffee Mug","price":8.75,"in_stock":true,"tags":["kitchen"],"description":"Ceramic mug"}
+{"id":5,"name":"Ruler","price":2.30,"in_stock":false,"tags":[],"description":null}
